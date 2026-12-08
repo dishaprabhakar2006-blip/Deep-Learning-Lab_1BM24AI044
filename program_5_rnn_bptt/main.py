@@ -184,8 +184,10 @@ def train_mfcc(path, epochs, batch_size=32):
     std = valid_train_frames.std(axis=0, keepdims=True) + 1e-6
     X_train = (X_train - mean) / std
     X_test = (X_test - mean) / std
-    X_train[np.arange(X_train.shape[0])[:, None], np.arange(X_train.shape[1])[None, :] >= len_train[:, None]] = 0.0
-    X_test[np.arange(X_test.shape[0])[:, None], np.arange(X_test.shape[1])[None, :] >= len_test[:, None]] = 0.0
+    train_valid_mask = (np.arange(X_train.shape[1])[None, :] < len_train[:, None])[:, :, None]
+    test_valid_mask = (np.arange(X_test.shape[1])[None, :] < len_test[:, None])[:, :, None]
+    X_train = np.where(train_valid_mask, X_train, 0.0)
+    X_test = np.where(test_valid_mask, X_test, 0.0)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     train_loader = DataLoader(
