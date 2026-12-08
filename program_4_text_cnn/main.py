@@ -22,7 +22,7 @@ class MultiCNN(nn.Module):
  def forward(self,x):
   z=self.e(x).transpose(1,2); outs=[]
   for i,c in enumerate(self.cs):
-   h=torch.relu(c(z))
+   h=torch.relu(c(z))[..., :z.shape[-1]]
    if self.gs is not None: h=h*torch.sigmoid(self.gs[i](z))
    outs.append(h.amax(2))
   return self.fc(torch.cat(outs,1))
