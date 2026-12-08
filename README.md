@@ -35,7 +35,7 @@ python program_1_optimization_mlp/main.py --epochs 2 --limit 3000
 python program_2_cnn_fundamentals/main.py --epochs 1 --limit 2000
 python program_3_residual_transfer_learning/main.py --mode compare --epochs 1 --limit 2000
 python program_4_text_cnn/main.py --epochs 1 --train-size 3000 --test-size 1000
-python program_5_rnn_bptt/main.py
+python program_5_rnn_bptt/main.py --prepare-fsdd --epochs 10
 python program_6_sequence_models/main.py --epochs 1 --samples 1000
 ```
 
