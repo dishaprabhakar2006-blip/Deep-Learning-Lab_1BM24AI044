@@ -199,7 +199,7 @@ def train_mfcc(path, epochs, batch_size=32):
         batch_size=64
     )
     model = nn.GRU(X_train.shape[2], 128, batch_first=True).to(device)
-    head = nn.Linear(64, 10).to(device)
+    head = nn.Linear(128, 10).to(device)
     optimizer = torch.optim.Adam(list(model.parameters()) + list(head.parameters()), lr=2e-3)
 
     for epoch in range(epochs):
