@@ -27,7 +27,7 @@ class MultiCNN(nn.Module):
    outs.append(h.amax(2))
   return self.fc(torch.cat(outs,1))
 def main(a):
- random.seed(7); torch.manual_seed(7); ds=load_dataset("ag_news")
+ random.seed(7); torch.manual_seed(7); ds=load_dataset("fancyzhx/ag_news")
  trrows=ds["train"].select(range(min(a.train_size,len(ds["train"])))); terows=ds["test"].select(range(min(a.test_size,len(ds["test"]))))
  cnt=Counter(w for r in trrows for w in tok(r["text"])); vocab={"<pad>":0,"<unk>":1}; vocab.update({w:i+2 for i,(w,c) in enumerate(cnt.most_common(a.vocab_size-2))})
  tr=DataLoader(News(trrows,vocab),batch_size=128,shuffle=True); te=DataLoader(News(terows,vocab),batch_size=256); dev="cuda" if torch.cuda.is_available() else "cpu"
