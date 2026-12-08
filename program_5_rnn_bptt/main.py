@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
+from torch.nn.utils.rnn import pack_padded_sequence
 import matplotlib.pyplot as plt
 
 
@@ -105,7 +106,7 @@ def prepare_fsdd(output_path, data_dir):
     if not recordings:
         raise FileNotFoundError("No WAV recordings found in the downloaded FSDD archive.")
 
-    features, labels, train_mask = [], [], []
+    features, labels, lengths, train_mask = [], [], [], []
     max_frames = 100
     for wav_path in sorted(recordings):
         filename = os.path.basename(wav_path)
@@ -117,11 +118,12 @@ def prepare_fsdd(output_path, data_dir):
         mfcc = librosa.feature.mfcc(
             y=audio, sr=sr, n_mfcc=20, n_fft=256, hop_length=80, n_mels=40
         ).T.astype("float32")
+        valid_length = min(len(mfcc), max_frames)
+        mfcc = mfcc[:max_frames]
         if len(mfcc) < max_frames:
             mfcc = np.pad(mfcc, ((0, max_frames - len(mfcc)), (0, 0)))
-        else:
-            mfcc = mfcc[:max_frames]
         features.append(mfcc)
+        lengths.append(valid_length)
         labels.append(int(digit))
         # FSDD defines recordings numbered 0-4 as test and 5-49 as train.
         train_mask.append(int(take) >= 5)
@@ -130,14 +132,16 @@ def prepare_fsdd(output_path, data_dir):
         raise RuntimeError("No FSDD files matched the expected digit_speaker_index.wav format.")
     X = np.stack(features)
     y = np.asarray(labels, dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
     train_mask = np.asarray(train_mask, dtype=bool)
-    X_train, y_train = X[train_mask], y[train_mask]
-    X_test, y_test = X[~train_mask], y[~train_mask]
+    X_train, y_train, len_train = X[train_mask], y[train_mask], lengths[train_mask]
+    X_test, y_test, len_test = X[~train_mask], y[~train_mask], lengths[~train_mask]
     if len(X_train) == 0 or len(X_test) == 0:
         raise RuntimeError("FSDD train/test split is empty; check the downloaded archive.")
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     np.savez_compressed(output_path, X_train=X_train, y_train=y_train,
-                        X_test=X_test, y_test=y_test)
+                        len_train=len_train, X_test=X_test, y_test=y_test,
+                        len_test=len_test)
     print(f"Prepared MFCC dataset: train={len(y_train)}, test={len(y_test)}, "
           f"features={X.shape[2]}, frames={X.shape[1]}")
     print(f"Saved prepared data to {output_path}")
@@ -153,6 +157,8 @@ def train_mfcc(path, epochs, batch_size=32):
     if {"X_train", "y_train", "X_test", "y_test"}.issubset(data.files):
         X_train, y_train = data["X_train"].astype("float32"), data["y_train"].astype("int64")
         X_test, y_test = data["X_test"].astype("float32"), data["y_test"].astype("int64")
+        len_train = data["len_train"].astype("int64") if "len_train" in data else np.full(len(y_train), X_train.shape[1])
+        len_test = data["len_test"].astype("int64") if "len_test" in data else np.full(len(y_test), X_test.shape[1])
     elif {"X", "y"}.issubset(data.files):
         # Backward-compatible path for user-prepared NPZ files.
         X, y = data["X"].astype("float32"), data["y"].astype("int64")
@@ -163,37 +169,46 @@ def train_mfcc(path, epochs, batch_size=32):
         split = max(1, int(0.8 * len(y)))
         X_train, y_train = X[indices[:split]], y[indices[:split]]
         X_test, y_test = X[indices[split:]], y[indices[split:]]
+        len_train = np.full(len(y_train), X_train.shape[1], dtype=np.int64)
+        len_test = np.full(len(y_test), X_test.shape[1], dtype=np.int64)
     else:
         raise ValueError("NPZ must contain X_train/y_train/X_test/y_test or X/y.")
 
     if X_train.ndim != 3 or X_test.ndim != 3 or X_train.shape[2] != X_test.shape[2]:
         raise ValueError("MFCC arrays must have shape (N,T,F) with matching feature dimensions.")
-    mean = X_train.mean(axis=(0, 1), keepdims=True)
-    std = X_train.std(axis=(0, 1), keepdims=True) + 1e-6
+    if np.any(len_train < 1) or np.any(len_test < 1):
+        raise ValueError("Every MFCC sequence must contain at least one valid frame.")
+    # Compute normalization statistics from real frames only (exclude padding).
+    valid_train_frames = np.concatenate([x[:n] for x, n in zip(X_train, len_train)], axis=0)
+    mean = valid_train_frames.mean(axis=0, keepdims=True)
+    std = valid_train_frames.std(axis=0, keepdims=True) + 1e-6
     X_train = (X_train - mean) / std
     X_test = (X_test - mean) / std
+    X_train[np.arange(X_train.shape[0])[:, None], np.arange(X_train.shape[1])[None, :] >= len_train[:, None]] = 0.0
+    X_test[np.arange(X_test.shape[0])[:, None], np.arange(X_test.shape[1])[None, :] >= len_test[:, None]] = 0.0
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     train_loader = DataLoader(
-        TensorDataset(torch.tensor(X_train), torch.tensor(y_train)),
+        TensorDataset(torch.tensor(X_train), torch.tensor(len_train), torch.tensor(y_train)),
         batch_size=batch_size, shuffle=True
     )
     test_loader = DataLoader(
-        TensorDataset(torch.tensor(X_test), torch.tensor(y_test)),
+        TensorDataset(torch.tensor(X_test), torch.tensor(len_test), torch.tensor(y_test)),
         batch_size=64
     )
-    model = nn.GRU(X_train.shape[2], 64, batch_first=True).to(device)
+    model = nn.GRU(X_train.shape[2], 128, batch_first=True).to(device)
     head = nn.Linear(64, 10).to(device)
-    optimizer = torch.optim.Adam(list(model.parameters()) + list(head.parameters()), lr=1e-3)
+    optimizer = torch.optim.Adam(list(model.parameters()) + list(head.parameters()), lr=2e-3)
 
     for epoch in range(epochs):
         model.train()
         total_loss = 0.0
-        for x, target in train_loader:
+        for x, lengths, target in train_loader:
             x, target = x.to(device), target.to(device)
             optimizer.zero_grad()
-            output, _ = model(x)
-            loss = nn.functional.cross_entropy(head(output[:, -1]), target)
+            packed = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+            _, hidden = model(packed)
+            loss = nn.functional.cross_entropy(head(hidden[-1]), target)
             loss.backward()
             nn.utils.clip_grad_norm_(list(model.parameters()) + list(head.parameters()), 1.0)
             optimizer.step()
@@ -202,10 +217,11 @@ def train_mfcc(path, epochs, batch_size=32):
         model.eval()
         correct = count = 0
         with torch.no_grad():
-            for x, target in test_loader:
+            for x, lengths, target in test_loader:
                 x, target = x.to(device), target.to(device)
-                output, _ = model(x)
-                correct += (head(output[:, -1]).argmax(1) == target).sum().item()
+                packed = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+                _, hidden = model(packed)
+                correct += (head(hidden[-1]).argmax(1) == target).sum().item()
                 count += len(target)
         print(f"MFCC epoch {epoch + 1}: train_loss={total_loss / len(y_train):.4f}, "
               f"test_accuracy={correct / count:.4f}")
